@@ -1,0 +1,29 @@
+### python3 tests/test_engine.py
+test_classic_cycle_tie_picks_later_opened (__main__.EngineRulesTest.test_classic_cycle_tie_picks_later_opened) ... ok
+test_closed_tx_cannot_operate (__main__.EngineRulesTest.test_closed_tx_cannot_operate) ... ok
+test_commit_applies_all_rows_and_releases_locks (__main__.EngineRulesTest.test_commit_applies_all_rows_and_releases_locks) ... ok
+test_concurrent_modify_lock_integrity (__main__.EngineRulesTest.test_concurrent_modify_lock_integrity) ... ok
+test_confirm_tampered_fingerprint_rejected (__main__.EngineRulesTest.test_confirm_tampered_fingerprint_rejected) ... ok
+test_fifo_grant_order_after_holder_rollback (__main__.EngineRulesTest.test_fifo_grant_order_after_holder_rollback) ... ok
+test_fifo_multiple_waiters_same_row_holder_commit (__main__.EngineRulesTest.test_fifo_multiple_waiters_same_row_holder_commit) ... ok
+test_max_four_open_transactions (__main__.EngineRulesTest.test_max_four_open_transactions) ... ok
+test_outside_cycle_change_does_not_invalidate_confirm (__main__.EngineRulesTest.test_outside_cycle_change_does_not_invalidate_confirm) ... ok
+test_private_changes_vs_committed_view (__main__.EngineRulesTest.test_private_changes_vs_committed_view) ... ok
+test_recommend_fewest_changed_rows (__main__.EngineRulesTest.test_recommend_fewest_changed_rows) ... ok
+test_rollback_undoes_all_changes_and_cancels_queue (__main__.EngineRulesTest.test_rollback_undoes_all_changes_and_cancels_queue) ... ok
+test_stale_confirm_rejected_and_state_preserved (__main__.EngineRulesTest.test_stale_confirm_rejected_and_state_preserved) ... ok
+test_three_cycle_recommendation (__main__.EngineRulesTest.test_three_cycle_recommendation) ... ok
+test_waiting_tx_only_rollback (__main__.EngineRulesTest.test_waiting_tx_only_rollback) ... ok
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.007s
+
+OK
+
+### python3 tests/verify_drill.py
+  [PASS] 0 调整量返回 400
+  [PASS] 不存在的事务返回 404
+
+==============================================================================
+试跑完成：52 项检查，失败 0 项
+RESULT: ALL CHECKS PASSED ✅

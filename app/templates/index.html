@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>库存行锁演练台 · Flask 行锁 / 死锁环演练</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true">🔒</div>
+    <div class="brand-text">
+      <h1>库存行锁演练台</h1>
+      <p>Flask 数据库行锁演练 · 最多 4 笔事务 · 排他写锁持有到事务结束 · 同行 FIFO 授锁 · 等待环诊断与建议回滚</p>
+    </div>
+  </div>
+  <div class="top-actions">
+    <button id="btn-open-tx" class="btn btn-primary" type="button">
+      ＋ 开启新事务 <span id="open-count" class="count-pill">0/4</span>
+    </button>
+    <button id="btn-classic" class="btn btn-ghost" type="button" title="重置并构造 T1 锁 R1 等 R2、T2 锁 R2 等 R1 的互锁">载入经典互锁</button>
+    <button id="btn-fifo" class="btn btn-ghost" type="button" title="T1 持 R3，T2/T3/T4 按请求顺序排队">载入 FIFO 排队</button>
+    <button id="btn-reset" class="btn btn-danger-ghost" type="button">重置演练</button>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="col-main">
+    <div class="card">
+      <div class="card-head">
+        <h2>公共库存 <span class="sub">（数字为已提交值）</span></h2>
+        <span class="hint">各事务未提交的改动不出现在这里</span>
+      </div>
+      <div class="table-wrap">
+        <table class="inv-table">
+          <thead>
+            <tr>
+              <th>行号</th>
+              <th>商品 / SKU</th>
+              <th class="num">已提交库存</th>
+              <th>行写锁持有方</th>
+              <th>等待队列（按请求顺序）</th>
+            </tr>
+          </thead>
+          <tbody id="inventory-body"></tbody>
+        </table>
+      </div>
+      <p class="foot-note">锁与队列是演练元数据；库存列始终只反映最近一次提交的结果。</p>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>事务工作台 <span class="sub" id="tx-slot-hint"></span></h2>
+        <span class="hint">选择库存行与调整量 → 修改（申请行锁）→ 提交 / 回滚</span>
+      </div>
+      <div id="tx-grid" class="tx-grid"></div>
+      <div id="closed-list" class="closed-list" hidden></div>
+    </div>
+  </section>
+
+  <aside class="col-side">
+    <div class="card diag-card">
+      <div class="card-head">
+        <h2>等待环诊断</h2>
+        <button id="btn-rediagnose" class="btn btn-small" type="button">重新诊断</button>
+      </div>
+      <div id="diagnosis" class="diagnosis"></div>
+      <div class="diag-rules">
+        <p><strong>诊断规则</strong></p>
+        <ol>
+          <li>沿「等待者 → 持锁者（争用行）」构造等待图并找出环。</li>
+          <li>建议回滚环内<strong>改动行数最少</strong>的事务；行数相同选<strong>后开启</strong>的。</li>
+          <li>建议是快照：确认时服务端复核环内等待关系；环内关系变化会要求重新诊断，库存与锁不动。</li>
+          <li>环外事务的启停与改动不影响确认。</li>
+        </ol>
+      </div>
+    </div>
+
+    <div class="card log-card">
+      <div class="card-head">
+        <h2>事件日志</h2>
+        <button id="btn-log-bottom" class="btn btn-small" type="button">跳到最新</button>
+      </div>
+      <div id="event-log" class="event-log" aria-live="polite"></div>
+    </div>
+  </aside>
+</main>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<footer class="footer">
+  <span>库存行锁演练台 · Flask + 线程安全锁引擎 · Docker Compose 启动</span>
+  <span id="poll-status" class="poll-status">连接中…</span>
+</footer>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
