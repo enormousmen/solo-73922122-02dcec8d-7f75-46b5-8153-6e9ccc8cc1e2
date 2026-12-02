@@ -36,9 +36,11 @@ python3 run.py                                # http://127.0.0.1:8000 （Flask �
 python3 -m gunicorn -w 1 -k gthread --threads 16 -b 0.0.0.0:8000 wsgi:app
 ```
 
-> 本交付沙箱内没有 Docker daemon（无 `docker` 二进制、无 `/var/run/docker.sock`），
+> 本交付沙箱内没有 Docker daemon（无 `docker` 二进制、无 `/var/run/docker.sock`、无 sudo），
 > 因此未能实际 `docker compose up`；但已用与 Dockerfile CMD **完全相同的 gunicorn 命令**
-> 在本机真实起服务并通过全部 HTTP / DOM 验证（见第 6 节），`docker-compose.yml` 也通过 YAML 解析校验。
+> （`-w 1 -k gthread --threads 16`）在本机真实起服务，通过全部 HTTP / DOM / 长历史并发
+> 验证（见第 5 节与 `tests/*_log.txt`），`docker-compose.yml` 也通过 YAML 解析校验。
+> 本次快照优化的持锁工作量对照与慢查询并发实测见第 3.4、5 节。
 
 ---
 
@@ -125,6 +127,40 @@ WSGI 入口：wsgi.py（gunicorn）、run.py（本地 flask run）
 
 错误统一为 `{ok:false, error:{code,message}}`，常见码：`max_transactions(409)`、`tx_waiting(409)`、`tx_closed(409)`、`tx_not_found(404)`、`bad_delta(400)`、`cycle_changed(409)`。
 
+### 3.4 `GET /api/state` 长历史优化（本次改动）
+
+演练跑久后 `txs` 中会积累大量**已结束事务**（序号单调不复用，页面「已结束」列表与 `/api/state.transactions` 都保留全量）。旧版 `snapshot()` 全程持有引擎 `RLock`，并在锁内 `sorted(self.txs.values())` 逐笔序列化全部事务、统计 `open_count`、构造等待边——1.2s 轮询的**持锁工作量随已结束事务数 N 线性增长**，会推迟其他网页的修改 / 提交 / 回滚 / 重置。
+
+优化把一次快照拆成两个阶段（响应字段与展示规则完全不变）：
+
+1. **锁内捕获** `_capture_snapshot() → _build_capture_locked()`：临界区只做与 N 无关的有界取数——
+   - 6 行库存的已提交值、锁主、FIFO 队列摘要（队列总长 ≤ 开放事务数 ≤ 4）；
+   - 仅遍历新增的开放事务索引 `self._live`（`active/waiting`，开事务时加入、提交/回滚时移出、reset 时清空）序列化至多 4 笔开放事务的完整卡片数据（含等待位置）；
+   - 等待边 / 等待环 / 建议只扫 `_live`（环成员必为等待中的开放事务）；
+   - 最近 120 条事件（日志本身环形保留 300 条）；
+   - 对本代追加式已结束列表 `self._closed` 只取**对象引用 + 长度** `closed_count`（O(1)），并复制 6 行库存视图 `inventory_view`、固化 `row_meta` 引用。
+2. **锁外整理** `_assemble_snapshot(cap)`：遍历 `cap.closed_list[:closed_count]`，用捕获时点的库存视图经纯函数 `_closed_tx_public()` 序列化全部已结束事务，再与开放记录合并、按 `seq` 升序排序（与旧版 `sorted(self.txs.values(), key=seq)` 同序），拼装出与旧版同构的响应字典；Flask 随后的 `jsonify` 也在锁外。
+
+时点一致性由捕获方式保证：
+
+- 捕获在同一临界区内完成，所有固化的 dict/list 都是新建纯数据；锁外不再读取引擎可变结构（除关闭后不再变更的事务对象本身）。
+- 锁外只读取历史列表的前 `closed_count` 个槽位；并发关闭只会在列表尾部追加（既有槽位与事务对象不变），捕获结果不含捕获之后才结束的事务。
+- `reset()` 整体替换 `self._closed` / `self._live` / `self.txs` 并重置序号；在途慢查询持有的是**旧列表引用与旧库存副本**，因此重置后事务号从 T1 复用时，旧查询仍完整返回旧代数据，新查询才看到新代。
+- 整理期间引擎锁完全释放，其他网页的提交 / 回滚 / 修改 / 重置可立即进入临界区。
+
+实测持锁工作量（本机 Python 3.11，`tests/bench_state_lock.py`，详见 `tests/state_optimization_log.txt`）：
+
+| 已结束 N | 锁内捕获 ms（新） | 完整快照 ms（新，含锁外整理） | 旧版全程持锁序列化 ms（对照复刻） |
+| --- | --- | --- | --- |
+| 0 | 0.016 | 0.018 | 0.015 |
+| 100 | 0.063 | 0.38 | 0.44 |
+| 500 | 0.062 | 2.06 | 2.13 |
+| 1000 | 0.063 | 4.20 | 4.32 |
+| 2000 | 0.063 | 8.93 | 10.53 |
+| 4000 | 0.063 | 18.86 | 20.50 |
+
+锁内捕获在 N=100→4000 区间恒定 **≈0.063 ms（1.00x）**；旧版持锁工作量同期增长 **46.6x**（绝对值 0.44→20.5 ms，且这还只是序列化本身，未计 JSON 编码）。注入 600ms 锁外整理延迟的慢查询期间，并发 `commit` / 开新事务+改库存（锁交接）/ `reset` / 重建经典环均在 **0.2ms 内**完成，且慢查询响应逐字段核对为捕获时点数据。
+
 ---
 
 ## 4. 自动化验证
@@ -133,16 +169,29 @@ WSGI 入口：wsgi.py（gunicorn）、run.py（本地 flask run）
 # 1) 引擎规则单测（15 项，纯标准库）
 python3 tests/test_engine.py
 
+# 1b) 快照长历史优化回归（6 项：字段契约/升序/锁内有界/慢查询并发提交与
+#     锁交接/慢查询期间重置与事务号复用/并发轮询不变量）
+python3 tests/test_snapshot_history.py
+
 # 2) 端到端试跑（Flask test client，52 项断言）：解环全链路 + 建议过期 + 环外不影响 + FIFO + 上限
 python3 tests/verify_drill.py          # 记录见 tests/verification_log.txt
 
+# 2b) 持锁工作量对照 + 慢查询并发实测（29 项核对，输出量表与计时）
+python3 tests/bench_state_lock.py      # 记录见 tests/state_optimization_log.txt
+
 # 3) 真实 HTTP 冒烟（先按第 1 节方式起服务）
 python3 tests/live_smoke.py http://127.0.0.1:8000   # 记录见 tests/live_smoke_log.txt
+
+# 3b) 真实服务长历史 + 4 轮询/变更并发 + 压测中重置（14 项核对，标准库）
+python3 tests/bench_http_history.py http://127.0.0.1:8000 400  # 记录见 tests/http_history_bench_log.txt
 
 # 4) 可选：jsdom 驱动真实 app.js 的 DOM 交互验证（需 npm install jsdom）
 NODE_PATH=<jsdom 的 node_modules> node tests/ui_jsdom_check.js http://127.0.0.1:8000
 NODE_PATH=<jsdom 的 node_modules> node tests/ui_form_check.js  http://127.0.0.1:8000
 ```
+
+> 本地非容器环境若用 `pip install --target` 把依赖装在自定义目录（如 `/tmp/pylibs`），
+> 运行 Python 脚本时加 `PYTHONPATH=/tmp/pylibs`；容器内依赖已在镜像中，无需此变量。
 
 ---
 
@@ -158,7 +207,16 @@ NODE_PATH=<jsdom 的 node_modules> node tests/ui_form_check.js  http://127.0.0.1
 | 前端表单链路 | jsdom：开事务→R3+5 提交→私有视图 205→快捷量→提交→公共 205 | **9/9 PASS**（`tests/ui_form_log.txt`） |
 | JS 语法 | `node --check app/static/app.js` | 通过 |
 | Compose 配置 | PyYAML 解析 `docker-compose.yml` | 通过（服务/端口/健康检查/构建上下文正确） |
-| 依赖可构建性 | PyPI 核对 `Flask==3.1.3`、`gunicorn==23.0.0` 均存在且支持 Python 3.12 | 确认 |
+| 依赖可构建性 | PyPI 安装 `Flask==3.1.3`、`gunicorn==23.0.0`（本机 Python 3.11 实测可装可跑；镜像为 Python 3.12） | 确认 |
+| 快照优化回归 | `tests/test_snapshot_history.py` | **6/6 PASS**（字段契约、乱序关闭升序、锁内有界、慢查询提交/交接、慢查询重置/号复用、并发不变量；日志并入 `tests/python_test_log.txt`） |
+| 持锁工作量对照 | `tests/bench_state_lock.py` | **29/29 PASS**；锁内捕获 N=100→4000 恒定 ≈0.063ms（1.00x），旧版持锁序列化 0.44→20.5ms（46.6x）；600ms 慢整理期间提交/重置 <0.2ms（`tests/state_optimization_log.txt`） |
+| 长历史真实 HTTP | gunicorn 同款 CMD + `tests/bench_http_history.py`（N=400） | **14/14 PASS**；构造 400 笔历史 8.6s；`GET /api/state` 中位 8.4ms/134.7KB；8s 内 762 次轮询 + 25 轮提交零不变量错误；4 线程压测中 `POST /api/reset` 18.8ms 成功且后续 3424 次轮询全部合法（`tests/http_history_bench_log.txt`） |
+| 优化后全量回归 | `test_engine.py` + `verify_drill.py` + `live_smoke.py` + 两套 jsdom | **15/15、52/52、22/22、17/17、9/9 全部通过**；gunicorn 日志无 error/traceback |
+
+本次优化的两个指定并发剧本实测结论：
+
+- **慢查询期间提交与锁交接**：1000 笔历史 + T1001 持 R1（捕获时点 R1=1100、T1001 active）；把锁外历史整理注入 600ms 延迟后发起 `GET /api/state`；整理期间主线程提交 T1001（R1→1200、放锁）并开启 T1002 改 R1 +1 接手。慢查询响应仍定格为 `R1=1100 / 锁主 T1001 / T1001 active 持 R1 / 明细 committed=1100、private=1200`，事务列表恰为 T1..T1001 升序、不含捕获后才开的 T1002；并发提交实测 0.04ms、交接 0.03ms。
+- **慢查询期间重置与事务号复用**：500 笔 R2 历史（R2=580）的慢查询整理期间执行 `reset()` 并用复用编号重建 T1/T2 经典环；在途旧查询完整返回旧代 500 笔事务、`R2=580`、旧代 T1 为已提交的 `R2+1`（未被新代等待中的 T1 覆盖）、无环；重置耗时 0.09ms。慢查询结束后的新查询正确看到新代经典环与种子库存。
 
 试跑中发现并修复了 **1 个真实前端缺陷**：诊断卡「确认」按钮的 `data-cycle` 在按钮上，而 `confirmCycle` 误从 `.cycle-card` 读取 `dataset.cycle`（卡片上是 `data-cycle-card`），会导致点击确认静默返回；jsdom 点击测试首先暴露该问题，已改为从按钮读取并复跑全部 UI 检查通过。
 
@@ -187,13 +245,18 @@ app/
   static/app.js              # 轮询渲染、诊断快照、确认过期处理、事务操作
 tests/
   test_engine.py            # 15 项引擎单测
-  verify_drill.py            # 52 项端到端试跑（解环/过期/环外/FIFO/上限）
-  live_smoke.py              # 对运行中服务的 22 项真实 HTTP 冒烟（stdlib）
+  test_snapshot_history.py  # 6 项快照长历史优化回归（字段契约/时点一致性/慢查询并发）
+  verify_drill.py           # 52 项端到端试跑（解环/过期/环外/FIFO/上限）
+  live_smoke.py             # 对运行中服务的 22 项真实 HTTP 冒烟（stdlib）
+  bench_state_lock.py       # 持锁工作量 vs 历史长度对照 + 慢查询提交/重置并发实测（29 项核对）
+  bench_http_history.py     # 真实服务长历史 + 轮询/变更/重置并发 HTTP 实测（14 项核对）
   ui_jsdom_check.js         # jsdom 点击确认 + 过期卡 DOM 验证（17 项）
-  ui_form_check.js           # jsdom 表单/提交链路验证（9 项）
-  verification_log.txt       # verify_drill 实测输出
-  python_test_log.txt        # 单测 + 端到端回归输出
-  live_smoke_log.txt         # 真实 HTTP 冒烟输出
+  ui_form_check.js          # jsdom 表单/提交链路验证（9 项）
+  verification_log.txt      # verify_drill 实测输出
+  python_test_log.txt       # 单测 + 快照回归 + 端到端回归输出
+  state_optimization_log.txt# 持锁工作量对照表 + 慢查询并发实测输出
+  http_history_bench_log.txt# 真实 gunicorn 长历史并发 HTTP 实测输出
+  live_smoke_log.txt        # 真实 HTTP 冒烟输出
   ui_dom_log.txt / ui_form_log.txt  # DOM 验证输出
 ```
 
@@ -203,7 +266,9 @@ tests/
 
 1. **锁模型是进程内仿真，不是直连真实 RDBMS。** 题目要求的「同行严格 FIFO 授锁」「按改动行数/开启顺序的建议算法」「确认时环内指纹复核」都是确定性教学语义；真实 PostgreSQL/MySQL 的行锁等待队列授锁顺序与死锁受害者选择由数据库内部策略决定，不提供这里所需的可审计 FIFO 与自定义建议。因此 `engine.py` 用 `RLock + 每行列锁 + FIFO 队列` 精确建模数据库行锁的关键概念（X 锁、锁持有到事务结束、等待队列、wait-for graph、死锁环、回滚级联），并在代码注释中给出对应关系。若后续要接真实 PostgreSQL，可把 `LockDrill` 的锁/队列层替换为「每事务一个连接 + `SELECT ... FOR UPDATE`/`UPDATE` 阻塞」，诊断与确认层可复用。
 2. **状态在内存、单进程。** Compose 固定 gunicorn `1 worker`；重启容器或点「重置演练」即清空。没有引入数据库/Redis 持久化——对一次演练足够，也避免多 worker 状态分裂。
-3. **本沙箱无法实际执行 Docker。** 环境无 Docker CLI / daemon / socket（且无 sudo）；Dockerfile 与 compose 未在本机 build/up。已做的替代验证：YAML 解析、依赖版本 PyPI 核对、用容器同款 gunicorn 命令在 Python 3.11 起服并通过 22 项 HTTP 与 26 项 jsdom 检查。在装有 Docker 的机器上执行 `docker compose up -d --build` 即可复现。
+3. **本沙箱无法实际执行 Docker。** 本次交付环境仍无 `docker` / `docker compose` 二进制、无 `/var/run/docker.sock` 与 dockerd（非 root、无 sudo），因此未能在本机 `docker compose up --build`；`docker-compose.yml` 已通过 PyYAML 解析（服务/端口/健康检查/构建上下文正确），`requirements.txt` 的三个固定版本已从 PyPI 实际安装。替代验证与容器完全同构：用 Dockerfile CMD 的同款命令 `python3 -m gunicorn -w 1 -k gthread --threads 16 -b 0.0.0.0:8000 wsgi:app`（gunicorn 23.0.0 + Flask 3.1.3，Python 3.11）真实起服，通过 22 项 HTTP 冒烟、14 项长历史并发 HTTP 核对、17+9 项 jsdom 检查，以及全部 Python 回归。在装有 Docker 的机器上执行 `docker compose up -d --build` 即可复现（镜像基础为 Python 3.12）。
 4. **未做真实浏览器截图/录屏**；改用 jsdom 执行真实 `app.js` 并对接真实后端完成点击链路验证（过程中确实抓到并修复了一个点击 bug）。
 5. 库存调整只接受非零整数，未强制「库存不能为负」之类业务约束——本演练焦点是锁与环；如需可在 `modify` 中加可用量校验。
 6. 最多 4 笔**同时开放**的事务；已提交/回滚的事务保留在页面「已结束」记录与事件日志中，开启新事务只受开放数限制，事务序号单调不复用（便于日志与指纹稳定）。若同时存在多个互不相交的等待环（4 笔事务可组成两个 2 环），诊断面板会为每个环各出一张建议卡，确认互不影响。
+7. **本次优化只消除了 `/api/state` 持锁取数随历史增长的问题，没有裁剪响应体。** 按「沿用原响应字段和展示规则」的要求，`transactions` 仍全量返回所有已结束事务、前端「已结束」列表仍全量渲染；历史极长（数千笔）时单次轮询的锁外整理 + JSON 体积仍为 O(N)（实测 N=4000 约 1.3MB、锁外整理约 19ms，且不持引擎锁）。另外各写操作响应（开事务/修改/提交/回滚/场景）仍按原契约携带一份完整 `state`，其序列化同样在锁外、不增加锁内工作量；若未来历史达到数万笔，可进一步给已结束列表加分页/限量或把写操作响应中的冗余 `state` 去掉（前端操作后本就会重新轮询），但那会改变响应体积/展示规则，需另行评估。
+8. 快照的一致性是**单进程内存语义下的时点一致**：锁内捕获与锁外整理之间允许并发提交/重置，靠固化视图 + 代际列表引用保证整份响应不串时点；它不提供跨进程或持久化快照（与第 2 条的单进程模型一致）。

@@ -108,6 +108,37 @@ class Event:
     text: str
 
 
+@dataclass
+class SnapshotCapture:
+    """一次 ``/api/state`` 取数时点在锁内固化的视图。
+
+    设计要点：
+
+    - ``rows`` / ``live_records`` / ``edges`` / ``cycles`` / ``events`` 都是锁内
+      新建的纯数据（dict/list），与引擎内部可变结构脱钩，锁外整理时不受并发
+      操作影响；
+    - ``inventory_view`` 是 6 行库存的整数副本，供锁外序列化已结束事务的
+      「已提交值 / 本事务视图」时使用，保证与库存表同一时点；
+    - ``closed_list`` 是本代（两次 reset 之间）追加式已结束事务列表的**对象
+      引用**，``closed_count`` 是取数时长度。锁内只做 ``len()``（O(1)），
+      不遍历历史；锁外只读取前 ``closed_count`` 个槽位——既有槽位引用的
+      事务关闭后不再变更，而 reset 只会把引擎的 ``self._closed`` 换成新列表，
+      旧捕获仍持有旧列表，因此重置后事务号复用也不会串代。
+    """
+
+    server_time: float
+    open_count: int
+    inventory_view: Dict[str, int]
+    row_meta: Dict[str, Dict[str, str]]
+    rows: List[Dict[str, Any]]
+    live_records: List[Dict[str, Any]]
+    closed_list: List["Transaction"]
+    closed_count: int
+    edges: List[Dict[str, Any]]
+    cycles: List[Dict[str, Any]]
+    events: List[Dict[str, Any]]
+
+
 # ---------------------------------------------------------------------------
 # 引擎
 # ---------------------------------------------------------------------------
@@ -118,6 +149,11 @@ class LockDrill:
         self._tx_seq = itertools.count(1)
         self._req_seq = itertools.count(1)
         self._event_seq = itertools.count(1)
+        # 开放事务索引（active/waiting，至多 MAX_OPEN_TRANSACTIONS 笔）：
+        # 状态轮询的锁内取数只遍历它，工作量与已结束事务数量无关。
+        self._live: Dict[str, Transaction] = {}
+        # 本代已结束事务的追加式列表（提交/回滚时追加，reset 时整体换新）。
+        self._closed: List[Transaction] = []
         self.reset(initial=True)
 
     # -- 基础工具 -----------------------------------------------------------
@@ -141,6 +177,10 @@ class LockDrill:
             self.inventory: Dict[str, int] = {r["row_id"]: int(r["stock"]) for r in self.rows}
             self.locks: Dict[str, RowLock] = {r["row_id"]: RowLock(row_id=r["row_id"]) for r in self.rows}
             self.txs: Dict[str, Transaction] = {}
+            # 整体替换历史索引：仍被在途慢查询捕获持有的旧列表不受影响，
+            # 新查询从空的新一代开始（事务号也从 T1 重新计数）。
+            self._live = {}
+            self._closed = []
             self.events: List[Event] = []
             self._tx_seq = itertools.count(1)
             self._req_seq = itertools.count(1)
@@ -153,7 +193,7 @@ class LockDrill:
 
     def open_transaction(self) -> Transaction:
         with self._rl:
-            open_count = sum(1 for t in self.txs.values() if t.status in OPEN_STATUSES)
+            open_count = len(self._live)
             if open_count >= MAX_OPEN_TRANSACTIONS:
                 raise EngineError(
                     "max_transactions",
@@ -169,6 +209,7 @@ class LockDrill:
                 opened_mono=time.monotonic(),
             )
             self.txs[tx_id] = tx
+            self._live[tx_id] = tx
             self._log("open", f"事务 {tx_id} 已开启（第 {seq} 笔，当前进行中 {open_count + 1}/{MAX_OPEN_TRANSACTIONS}）。")
             return tx
 
@@ -286,6 +327,9 @@ class LockDrill:
             tx.close_reason = "commit"
             tx.holds.clear()
             tx.pending = None
+            # 移入本代已结束历史（追加，O(1)）；此后该事务对象不再被修改。
+            self._live.pop(tx_id, None)
+            self._closed.append(tx)
             self._log(
                 "commit",
                 f"事务 {tx_id} 提交：{len(summary)} 行改动写入公共库存 "
@@ -325,6 +369,10 @@ class LockDrill:
             tx.close_reason = reason
             tx.holds.clear()
             tx.pending = None
+            # 移入本代已结束历史（追加，O(1)）；回滚后的事务明细即为页面
+            # “已结束”列表所展示的形状（改动已撤销，changes 为空）。
+            self._live.pop(tx_id, None)
+            self._closed.append(tx)
 
             reason_text = "诊断建议确认" if reason == "cycle_confirm" else "用户手动"
             self._log(
@@ -414,7 +462,9 @@ class LockDrill:
 
     def _wait_edges_locked(self) -> List[Dict[str, Any]]:
         edges: List[Dict[str, Any]] = []
-        for tx in self.txs.values():
+        # 只扫描开放事务索引（至多 MAX_OPEN_TRANSACTIONS 笔）；已结束事务
+        # 不可能持有有效等待请求，遍历全量 txs 会让轮询锁内工作量随历史增长。
+        for tx in self._live.values():
             if tx.status != STATUS_WAITING or tx.pending is None:
                 continue
             row_id = tx.pending["row_id"]
@@ -639,32 +689,129 @@ class LockDrill:
         }
 
     def snapshot(self) -> Dict[str, Any]:
+        """构造一次取数时点的完整状态快照（响应字段与历史版本完全一致）。
+
+        分为两个阶段：
+
+        1. :meth:`_capture_snapshot` 在引擎锁内完成全部**有界**取数：6 行
+           库存/锁/队列、至多 4 笔开放事务的完整公开记录、等待边、等待环、
+           最近 120 条事件，以及已结束历史列表的 O(1) 句柄与长度。锁内
+           工作量与已结束事务数量无关；
+        2. :meth:`_assemble_snapshot` 在锁外遍历全部已结束事务、整理历史
+           明细并拼装响应。此期间其他网页的修改/提交/回滚/重置可正常获取
+           引擎锁。所有锁外读取都来自锁内固化的视图或关闭后不再变更的
+           事务对象，因此即便整理期间发生锁交接或重置后事务号复用，返回的
+           仍是捕获时点的同一份一致数据。
+        """
+        capture = self._capture_snapshot()
+        return self._assemble_snapshot(capture)
+
+    def _capture_snapshot(self) -> SnapshotCapture:
+        """锁内取数阶段：临界区只做 O(行数 + 开放事务 + 队列/事件上限) 的工作。"""
         with self._rl:
-            rows = []
-            for r in self.rows:
-                lock = self.locks[r["row_id"]]
-                rows.append({
-                    "row_id": r["row_id"],
-                    "sku": r["sku"],
-                    "name": r["name"],
-                    "committed": self.inventory[r["row_id"]],
-                    "lock_owner": lock.owner,
-                    "queue": [
-                        {"req_id": q.req_id, "tx_id": q.tx_id, "delta": q.delta,
-                         "enqueue_seq": q.enqueue_seq}
-                        for q in lock.queue
-                    ],
-                })
-            txs = [self._tx_public_locked(t) for t in sorted(self.txs.values(), key=lambda t: t.seq)]
-            return {
-                "server_time": time.time(),
-                "max_transactions": MAX_OPEN_TRANSACTIONS,
-                "open_count": sum(1 for t in self.txs.values() if t.status in OPEN_STATUSES),
-                "rows": rows,
-                "inventory": dict(self.inventory),
-                "transactions": txs,
-                "edges": self._wait_edges_locked(),
-                "cycles": self._build_cycles_locked(),
-                "events": [{"seq": e.seq, "wall": e.wall, "kind": e.kind, "text": e.text}
-                           for e in self.events[-120:]],
-            }
+            return self._build_capture_locked()
+
+    def _build_capture_locked(self) -> SnapshotCapture:
+        rows = []
+        for r in self.rows:
+            lock = self.locks[r["row_id"]]
+            rows.append({
+                "row_id": r["row_id"],
+                "sku": r["sku"],
+                "name": r["name"],
+                "committed": self.inventory[r["row_id"]],
+                "lock_owner": lock.owner,
+                "queue": [
+                    {"req_id": q.req_id, "tx_id": q.tx_id, "delta": q.delta,
+                     "enqueue_seq": q.enqueue_seq}
+                    for q in lock.queue
+                ],
+            })
+
+        # 开放事务至多 MAX_OPEN_TRANSACTIONS 笔；其公开记录（含等待队列
+        # 位置）必须在锁内按当前队列计算并固化为纯 dict。
+        live_txs = sorted(self._live.values(), key=lambda t: t.seq)
+        live_records = [self._tx_public_locked(t) for t in live_txs]
+
+        events = [
+            {"seq": e.seq, "wall": e.wall, "kind": e.kind, "text": e.text}
+            for e in self.events[-120:]
+        ]
+
+        return SnapshotCapture(
+            server_time=time.time(),
+            open_count=len(self._live),
+            inventory_view=dict(self.inventory),
+            row_meta=self.row_meta,
+            rows=rows,
+            live_records=live_records,
+            # 只取句柄与长度：不在锁内遍历 N 条已结束事务。
+            closed_list=self._closed,
+            closed_count=len(self._closed),
+            edges=self._wait_edges_locked(),
+            cycles=self._build_cycles_locked(),
+            events=events,
+        )
+
+    @staticmethod
+    def _closed_tx_public(
+        tx: Transaction,
+        inventory_view: Dict[str, int],
+        row_meta: Dict[str, Dict[str, str]],
+    ) -> Dict[str, Any]:
+        """在锁外序列化一笔已结束事务。
+
+        事务关闭（提交/回滚）后其字段不再被任何路径修改；库存与行元数据
+        使用捕获时点的固化视图，语义与旧版在同一把锁内调用
+        :meth:`_tx_public_locked` 完全一致（旧版读到的也是该取数时点的
+        库存）。已结束事务的 ``pending`` 必为 ``None``、``holds`` 已清空。
+        """
+        changes = []
+        for row_id, delta in sorted(tx.delta_by_row.items()):
+            meta = row_meta[row_id]
+            committed_value = inventory_view[row_id]
+            changes.append({
+                "row_id": row_id,
+                "name": meta["name"],
+                "sku": meta["sku"],
+                "delta": delta,
+                "committed_value": committed_value,
+                "private_value": committed_value + delta,
+            })
+        return {
+            "id": tx.tx_id,
+            "seq": tx.seq,
+            "opened_wall": tx.opened_wall,
+            "status": tx.status,
+            "holds": sorted(tx.holds),
+            "changes": changes,
+            "changed_rows": len(tx.touched_rows),
+            "change_steps": tx.change_steps,
+            "pending": None,
+            "closed_wall": tx.closed_wall,
+            "close_reason": tx.close_reason,
+        }
+
+    def _assemble_snapshot(self, cap: SnapshotCapture) -> Dict[str, Any]:
+        """锁外整理阶段：O(已结束事务数) 的历史明细序列化在此完成。"""
+        transactions: List[Dict[str, Any]] = list(cap.live_records)
+
+        # 仅读取捕获时点之前的列表前缀。并发关闭只会在列表尾部追加
+        # （既有槽位不变），重置则已把引擎属性换成新列表，都不会污染本捕获。
+        for tx in cap.closed_list[: cap.closed_count]:
+            transactions.append(self._closed_tx_public(tx, cap.inventory_view, cap.row_meta))
+
+        # 与旧版一致：transactions 为全部事务按开启序号升序（开放与已结束混排）。
+        transactions.sort(key=lambda t: t["seq"])
+
+        return {
+            "server_time": cap.server_time,
+            "max_transactions": MAX_OPEN_TRANSACTIONS,
+            "open_count": cap.open_count,
+            "rows": cap.rows,
+            "inventory": dict(cap.inventory_view),
+            "transactions": transactions,
+            "edges": cap.edges,
+            "cycles": cap.cycles,
+            "events": cap.events,
+        }

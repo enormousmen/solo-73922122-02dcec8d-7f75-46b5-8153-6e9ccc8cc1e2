@@ -1,4 +1,7 @@
-### python3 tests/test_engine.py
+### python3 -m py_compile app/*.py run.py wsgi.py tests/*.py
+py_compile: ALL OK
+
+### PYTHONPATH=/tmp/pylibs python3 tests/test_engine.py
 test_classic_cycle_tie_picks_later_opened (__main__.EngineRulesTest.test_classic_cycle_tie_picks_later_opened) ... ok
 test_closed_tx_cannot_operate (__main__.EngineRulesTest.test_closed_tx_cannot_operate) ... ok
 test_commit_applies_all_rows_and_releases_locks (__main__.EngineRulesTest.test_commit_applies_all_rows_and_releases_locks) ... ok
@@ -20,7 +23,24 @@ Ran 15 tests in 0.007s
 
 OK
 
-### python3 tests/verify_drill.py
+### PYTHONPATH=/tmp/pylibs python3 tests/test_snapshot_history.py
+test_polls_while_mutations_keep_snapshot_invariants (__main__.ConcurrentPollTest.test_polls_while_mutations_keep_snapshot_invariants) ... ok
+test_commit_and_lock_handover_during_slow_history_assembly (__main__.SlowQueryConcurrencyTest.test_commit_and_lock_handover_during_slow_history_assembly) ... ok
+test_reset_and_tx_id_reuse_during_slow_assembly_keeps_old_generation_coherent (__main__.SlowQueryConcurrencyTest.test_reset_and_tx_id_reuse_during_slow_assembly_keeps_old_generation_coherent) ... ok
+test_closed_history_returned_in_seq_order_even_when_closed_out_of_order (__main__.SnapshotContractTest.test_closed_history_returned_in_seq_order_even_when_closed_out_of_order) ... ok
+test_locked_capture_only_holds_history_handle (__main__.SnapshotContractTest.test_locked_capture_only_holds_history_handle) ... ok
+test_response_fields_unchanged_for_classic_scene (__main__.SnapshotContractTest.test_response_fields_unchanged_for_classic_scene) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 2.457s
+
+OK
+
+[slow-commit] commit=0.0ms handover(open+modify)=0.0ms (慢整理注入 400ms)
+
+[slow-reset] reset=0.1ms reset+rebuild-classic=0.2ms (慢整理注入 400ms)
+
+### PYTHONPATH=/tmp/pylibs python3 tests/verify_drill.py
   [PASS] 0 调整量返回 400
   [PASS] 不存在的事务返回 404
 
